@@ -554,12 +554,102 @@
       const data = await kernelJson("/api/lute/md2html", { markdown: text });
       if (data && typeof data.html === "string" && data.html.trim()) {
         /* Lute 会给每个块挂上思源的 id / updated 属性,博客园用不上,去掉更干净 */
-        return data.html.replace(/\s+id="[^"]*"/g, "").replace(/\s+updated="[^"]*"/g, "");
+        const html = data.html.replace(/\s+id="[^"]*"/g, "").replace(/\s+updated="[^"]*"/g, "");
+        return cnblogsHtml(html);
       }
     } catch (e) {
       console.warn(`${NAME}:内核 md2html 不可用,改用内置转换`, e);
     }
-    return mdToHtmlSimple(text);
+    return cnblogsHtml(mdToHtmlSimple(text));
+  }
+
+  /* ============================================================
+   * 博客园只认标准 HTML + 自己的 MathJax:
+   *   - Lute 的数学块是 div/span.language-math,博客园会当成普通文字显示,
+   *     要还原成 $...$ / $$...$$ 交给博客园的 MathJax;
+   *   - callout 是思源自己的 div.callout,博客园没有这段 CSS,
+   *     用原生 blockquote 保留图标、标题和内容;
+   *   - 表格单元格里的内联 HTML(比如 <sub>)会被 Lute 转义成字面量,
+   *     在单元格范围内还原常用的行内标签,并去掉单元格里多余的 <p>。
+   * ============================================================ */
+  function cnblogsHtml(html) {
+    let out = String(html || "");
+
+    /* 数学:先块级后行内;博客园后台开启 MathJax3 后认 $/$$ */
+    out = out.replace(/<div\s+class="language-math"[^>]*>([\s\S]*?)<\/div>/g,
+      (m, tex) => `<div>$$${tex.trim()}$$</div>`);
+    out = out.replace(/<span\s+class="language-math"[^>]*>([\s\S]*?)<\/span>/g,
+      (m, tex) => `$${tex.trim()}$`);
+
+    /* 表格单元格:还原 Lute 转义的行内标签,顺手清理 <p> 与 &#10; */
+    out = out.replace(/<(th|td)(\b[^>]*)>([\s\S]*?)<\/\1>/gi, (m, tag, attrs, body) => {
+      let cell = body;
+      cell = cell.replace(/&lt;(\/?)(sub|sup|br|mark|kbd|u|s|del|ins|b|i|em|strong)&gt;/gi,
+        (m2, slash, name) => `<${slash}${name}>`);
+      cell = cell.replace(/&lt;\/?p(?:\s[^&]*)?&gt;/gi, " ");
+      cell = cell.replace(/&#10;|&#xA;/gi, " ");
+      return `<${tag}${attrs}>${cell.trim()}</${tag}>`;
+    });
+
+    /* callout:按 div 嵌套深度找配对的结束标签,内容里的 div(如公式)不会被截断 */
+    out = cnblogsCallouts(out);
+    return out.replace(/<p>\u200d<\/p>/g, "");
+  }
+
+  function cnblogsDivClose(html, from) {
+    let depth = 1;
+    let i = from;
+    while (i < html.length) {
+      const nextOpen = html.indexOf("<div", i);
+      const nextClose = html.indexOf("</div>", i);
+      if (nextClose < 0) return html.length;
+      if (nextOpen >= 0 && nextOpen < nextClose && /^<div[\s>]/i.test(html.slice(nextOpen, nextOpen + 5))) {
+        depth++;
+        const gt = html.indexOf(">", nextOpen);
+        i = gt >= 0 ? gt + 1 : nextOpen + 4;
+      } else if (nextOpen >= 0 && nextOpen < nextClose) {
+        i = nextOpen + 4;
+      } else {
+        depth--;
+        if (depth === 0) return nextClose;
+        i = nextClose + 6;
+      }
+    }
+    return html.length;
+  }
+
+  function cnblogsCallouts(html) {
+    const out = [];
+    const re = /<div\s+class="callout"[^>]*>/g;
+    let pos = 0;
+    let m;
+    while ((m = re.exec(html))) {
+      if (m.index < pos) continue;
+      const tagEnd = m.index + m[0].length;
+      const close = cnblogsDivClose(html, tagEnd);
+      if (close >= html.length) break;
+      const inner = html.slice(tagEnd, close);
+      const infoMatch = inner.match(/<div\s+class="callout-info"[^>]*>([\s\S]*?)<\/div>/);
+      const info = infoMatch ? infoMatch[1] : "";
+      const iconMatch = info.match(/<span[^>]*class="callout-icon"[^>]*>([\s\S]*?)<\/span>/);
+      const titleMatch = info.match(/<span[^>]*class="callout-title"[^>]*>([\s\S]*?)<\/span>/);
+      const icon = iconMatch ? iconMatch[1].trim() : "";
+      const title = titleMatch ? titleMatch[1].replace(/<[^>]*>/g, "").trim() : "";
+      let content = "";
+      const cm = /<div\s+class="callout-content"[^>]*>/.exec(inner);
+      if (cm) {
+        const cStart = cm.index + cm[0].length;
+        const cEnd = cnblogsDivClose(inner, cStart);
+        content = inner.slice(cStart, cEnd);
+      }
+      const head = [icon, title].filter(Boolean).join(" ");
+      out.push(html.slice(pos, m.index));
+      out.push(`<blockquote>${head ? `<p><strong>${head}</strong></p>` : ""}${cnblogsHtml(content)}</blockquote>`);
+      pos = close + 6;
+      re.lastIndex = pos;
+    }
+    out.push(html.slice(pos));
+    return out.join("");
   }
 
   /* 简版 Markdown → HTML:只为「内核没有 md2html」这种老版本兜底,
