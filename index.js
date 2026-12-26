@@ -53,6 +53,8 @@
   /* 显示用的名字(提示语前缀)。内部品牌/类名前缀仍用 Lightgarden,别混 */
   const NAME = "轻舟";
   const DATA_KEY = "settings";
+  /* 发布关系日志:比 settings 多一层保护,mappings / publishQueue 不能只靠这一份文件 */
+  const JOURNAL_KEY = "publishJournal";
   /* 标签页类型:addTab 注册用;openTab 时以 name + 该值作为 custom.id */
   const TAB_TYPE = "LightgardenTab";
 
@@ -1824,6 +1826,19 @@
      这时新建会被博客园拦下(相同标题的博文已存在),必须把真正的 id 找回来走更新 */
   const CNB_TITLE_LOOKUP_POSTS = 100;
 
+  function cnbDocMarker(docId) {
+    const id = String(docId || "").trim();
+    return id ? `<!-- qingzhou-doc:${id} -->` : "";
+  }
+
+  /* 在正文尾部放一个 HTML 注释形式的隐藏标记:以后就算改了标题、本地关联又丢了,
+     也能在服务端凭 docId 找回原来那篇博文走更新。保存前先清掉旧标记,防重复叠加 */
+  function cnbBodyWithMarker(bodyHtml, docId) {
+    const marker = cnbDocMarker(docId);
+    const clean = String(bodyHtml || "").replace(/<!--\s*qingzhou-doc:[^>]*-->/g, "").trimEnd();
+    return marker ? `${clean}\n${marker}` : clean;
+  }
+
   async function cnbFindPostByTitle(authInput, title) {
     const auth = metaAuth(authInput);
     const want = String(title || "").trim();
@@ -1842,6 +1857,40 @@
     const id = metaPickField(hit, ["postid", "post_id", "id"]);
     if (id == null || String(id).trim() === "") return null;
     return { id, post: hit };
+  }
+
+  /* 按「正文标记 → 完全同名」的顺序在最近博文里找本篇对应的那一篇:
+     本地 mapping 丢了也能找回原来的博文,更新不会变成新建 */
+  async function cnbFindPostForDoc(authInput, title, docId) {
+    const auth = metaAuth(authInput);
+    const want = String(title || "").trim();
+    const marker = cnbDocMarker(docId);
+    if (!marker && !want) return null;
+    const blogId = auth.blogId || auth.blogApp || "";
+    let posts;
+    try {
+      posts = await metaRpc(auth, "metaWeblog.getRecentPosts",
+        [blogId, auth.username, auth.token, CNB_TITLE_LOOKUP_POSTS]);
+    } catch (e) {
+      return null;
+    }
+    const list = Array.isArray(posts) ? posts : [];
+    const bodyOf = (p) => String(metaPickField(p, ["description", "postBody", "body"]) || "");
+    let hit = null;
+    let by = "";
+    if (marker) {
+      hit = list.find((p) => bodyOf(p).includes(marker));
+      if (hit) by = "marker";
+    }
+    if (!hit && want) {
+      hit = list.find((p) => String(metaPickField(p, ["title"]) || "").trim() === want);
+      if (hit) by = "title";
+    }
+    if (!hit) return null;
+    const id = metaPickField(hit, ["postid", "post_id", "id"]);
+    if (id == null || String(id).trim() === "") return null;
+    const url = metaPickField(hit, ["link", "url", "permaLink"]) || "";
+    return { id, url: url ? fixUrl(url) : "", by };
   }
 
   function dupTitleHint(title) {
@@ -3794,6 +3843,8 @@
       this._saveTimer = null;
       /* 设置页文本框那点「边打边存」的小延时(见 _wirePaneHexo) */
       this._textTimer = null;
+      /* 发布关系日志的串行写链(见 _journalAppend) */
+      this._journalChain = null;
     }
 
     _metaAuth() {
@@ -3903,6 +3954,9 @@
       /* 发布清单:用户手动加进来的待发布文档(不是思源全部笔记)。
          首次升级时会在 _queue() 里用已发布关联表铺一份进来。 */
       if (!Array.isArray(this.data.publishQueue)) this.data.publishQueue = null;
+      /* 发布关系在 settings 之外另有一份事件日志:旧实例的 onunload 可能用旧内存
+         把 settings 整份写回去,这里把日志按顺序重放,刚发布的关联与清单不会跟着丢 */
+      await this._journalReplay();
 
       /* 清掉旧插件(轻迹)遗留的配置键,数据文件里不再留着没用的东西 */
       ["typeGroups", "metricGroups", "types", "dockEnabled", "dockCompact", "dockVisible",
@@ -4017,6 +4071,112 @@
     }
 
     /* —— 数据落盘(防抖;卸载时兜底冲一次) —— */
+    /* ============================================================
+     * 发布关系日志(独立于 settings 的一份事件流)
+     *   mappings / publishQueue 只放在 settings 里不安全:手机端一次发布后,
+     *   思源可能触发插件重载,旧实例 onunload 的 _flushSave() 会用它的旧内存
+     *   把整份 settings 写回磁盘,刚发布的映射和发布清单就被覆盖回空。
+     *   所以每次关系变化额外追加一条小事件到 publishJournal(不同文件),
+     *   onload 时按顺序重放。settings 仍然是主数据,老用户迁移不需要脚本。
+     * ============================================================ */
+    _journalClone(value) {
+      try { return JSON.parse(JSON.stringify(value)); } catch (e) { return value; }
+    }
+
+    /* 追加事件:同一实例内串行;每次先读盘再追加,不能缓存旧数组 ——
+       两个实例同时写时,缓存会让后一个把前一个的事件吃掉。
+       写失败只警告,不打断正常发布(settings 里仍有那一份)。 */
+    _journalAppend(events) {
+      const list = (Array.isArray(events) ? events : [events]).filter((e) => e && typeof e === "object");
+      if (!list.length) return Promise.resolve();
+      if (typeof this.saveData !== "function" || typeof this.loadData !== "function") return Promise.resolve();
+      /* 给这一批事件各发一个唯一 uid:两个实例同时写同一份日志时后写的会盖掉先写的,
+         写完后读回来自查,少了就并入再写,直到自己的事件都能在盘里看到 */
+      const stamp = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const own = list.map((ev, i) => Object.assign({}, ev, { t: Date.now(), uid: `${stamp}-${i}`, seq: 0 }));
+      const run = async () => {
+        for (let attempt = 0; attempt < 6; attempt++) {
+          let stored = null;
+          try { stored = await this.loadData(JOURNAL_KEY); } catch (e) { stored = null; }
+          const events = stored && Array.isArray(stored.events) ? stored.events.slice() : [];
+          const have = new Set(events.map((ev) => ev && ev.uid).filter(Boolean));
+          let seq = events.reduce((max, ev) => Math.max(max, Number(ev && ev.seq) || 0), 0);
+          let added = 0;
+          own.forEach((ev) => {
+            if (have.has(ev.uid)) return;
+            seq += 1;
+            events.push(Object.assign({}, ev, { seq }));
+            added += 1;
+          });
+          if (added) {
+            /* 只留最近 4000 条:关系变动是小事件,够用很久,也不会无限涨 */
+            await this.saveData(JOURNAL_KEY, { version: 1, events: events.slice(-4000) });
+          }
+          let check = null;
+          try { check = await this.loadData(JOURNAL_KEY); } catch (e) { check = null; }
+          const kept = new Set((check && Array.isArray(check.events) ? check.events : [])
+            .map((ev) => ev && ev.uid).filter(Boolean));
+          if (own.every((ev) => kept.has(ev.uid))) return;
+          await new Promise((r) => setTimeout(r, 20 * (attempt + 1)));
+        }
+        console.warn(`${NAME}:发布关系日志被并发写入覆盖,重试后仍未确认写入`);
+      };
+      this._journalChain = (this._journalChain || Promise.resolve()).then(run, run)
+        .catch((e) => {
+          console.warn(`${NAME}:写发布关系日志失败`, e);
+        });
+      return this._journalChain;
+    }
+
+    /* 把一条事件应用到内存数据。按事件发生顺序重放,重复重放同一版日志结果一致:
+       同一个 docId 的映射后写覆盖先写;队列项用 queue-set 整项覆盖,queue-remove 删除 */
+    _journalApply(ev) {
+      if (!ev || typeof ev !== "object") return;
+      const docId = String(ev.docId || "");
+      if (ev.type === "mapping") {
+        if (!this.data.mappings || typeof this.data.mappings !== "object") this.data.mappings = {};
+        if (!docId) return;
+        if (ev.record && typeof ev.record === "object") this.data.mappings[docId] = ev.record;
+        else delete this.data.mappings[docId];
+        return;
+      }
+      if (ev.type === "hexo-mapping") {
+        if (!this.data.hexoMappings || typeof this.data.hexoMappings !== "object") this.data.hexoMappings = {};
+        if (!docId) return;
+        if (ev.record && typeof ev.record === "object") this.data.hexoMappings[docId] = ev.record;
+        else delete this.data.hexoMappings[docId];
+        return;
+      }
+      if (ev.type === "mappings-clear") {
+        if (ev.plat === "hexo") this.data.hexoMappings = {};
+        else this.data.mappings = {};
+        return;
+      }
+      if (ev.type === "queue-set") {
+        if (!Array.isArray(this.data.publishQueue)) this.data.publishQueue = [];
+        const item = ev.item;
+        if (!item || !item.id) return;
+        const at = this.data.publishQueue.findIndex((x) => x && x.id === item.id);
+        if (at >= 0) this.data.publishQueue[at] = this._journalClone(item);
+        else this.data.publishQueue.push(this._journalClone(item));
+        return;
+      }
+      if (ev.type === "queue-remove") {
+        if (!Array.isArray(this.data.publishQueue)) this.data.publishQueue = [];
+        this.data.publishQueue = this.data.publishQueue.filter((x) => !x || x.id !== ev.id);
+      }
+    }
+
+    /* 读日志并重放;日志文件还不存在 / 损坏就当空,继续用 settings 里的关系 */
+    async _journalReplay() {
+      if (typeof this.loadData !== "function") return;
+      try {
+        const stored = await this.loadData(JOURNAL_KEY);
+        const events = stored && Array.isArray(stored.events) ? stored.events : [];
+        events.forEach((ev) => this._journalApply(ev));
+      } catch (e) { /* 不影响插件启动 */ }
+    }
+
     /* 延后一点落盘,合并短时间内的多次改动(登录弹窗里每个字符都会调它) */
     saveDataSoon() {
       if (this._saveTimer) return;
@@ -6426,11 +6586,18 @@
     /* 清单里缺标题的(旧数据 / 刚加入的)补一次 —— 只补「当前这一页」要显示的条目:
        分页之后看不见的行不必白发一次查询请求,这也算是按需(懒)加载 */
     async _refreshQueueTitles() {
-      const need = this._paginate(this._queueSorted(), this._ui.queuePage).items.filter((it) => !it.title);
+        const need = this._paginate(this._queueSorted(), this._ui.queuePage).items.filter((it) => !it.title);
       if (!need.length) return;
       try {
         const map = await docTitles(need.map((it) => it.id));
-        this._queue().forEach((it) => { if (!it.title && map[it.id]) it.title = map[it.id]; });
+        const changed = [];
+        this._queue().forEach((it) => {
+          if (!it.title && map[it.id]) {
+            it.title = map[it.id];
+            changed.push({ type: "queue-set", item: this._journalClone(it) });
+          }
+        });
+        if (changed.length) this._journalAppend(changed);
         this.saveDataSoon();
         this._paintQueue();
       } catch (e) { /* 补标题失败不影响使用 */ }
@@ -6445,15 +6612,18 @@
       (this._ui.docResults || []).forEach((r) => { titleOf[r.id] = r.content || ""; });
       const plat = target === "cnblogs" || target === "hexo" ? target : "";
       let n = 0;
+      const events = [];
       ids.forEach((id) => {
         if (!id || have.has(id)) return;
         const item = { id, title: titleOf[id] || "", addedAt: Date.now() };
         /* 只在真指定了平台时才落 targets —— 老数据没有它,等于「未指定」 */
         if (plat) this._setQueueTargets(item, [plat]);
         q.push(item);
+        events.push({ type: "queue-set", item: this._journalClone(item) });
         n++;
       });
       if (n) {
+        this._journalAppend(events);
         this.saveDataSoon();
         this._paintQueue();
         this._refreshQueueTitles();
@@ -6464,6 +6634,7 @@
     _removeFromQueue(id, repaint) {
       this.data.publishQueue = this._queue().filter((it) => it.id !== id);
       if (this._ui.selectedDocId === id) this._ui.selectedDocId = "";
+      this._journalAppend({ type: "queue-remove", id });
       this._flushSave();
       if (typeof repaint === "function") repaint();
       else this._paintQueue();
@@ -6685,6 +6856,7 @@
           const plat = btn.dataset.plat;
           const next = cur.includes(plat) ? cur.filter((t) => t !== plat) : [...cur, plat];
           this._setQueueTargets(item, next);
+          this._journalAppend({ type: "queue-set", item: this._journalClone(item) });
           this.saveDataSoon();
           repaint();
           if (this._ui.view === "cnblogs" || this._ui.view === "hexo") this._paintPending(this._ui.view);
@@ -7712,7 +7884,24 @@
         if (form.autoTags !== false && Array.isArray(form.docTags)) {
           tags = [...new Set([...tags, ...form.docTags])];
         }
-        const mapping = this.data.mappings[docId];
+        let mapping = this.data.mappings[docId];
+        /* 本地没有关联记录(升级前丢了 / 换设备 / 清过缓存):先到服务端找本篇。
+           先认正文里的 docId 隐藏标记,再认「标题完全一致」。找不到才真正新建,
+           避免同一篇文档每次发出去都变成一篇新博文 */
+        if (!(mapping && mapping.postId > 0)) {
+          this._log("本地没有关联记录,先到博客园找同一篇(正文标记 → 同名)…");
+          const found = await cnbFindPostForDoc(this._metaAuth(), title, docId);
+          if (found) {
+            mapping = {
+              postId: Number(found.id) || found.id,
+              title,
+              url: found.url || "",
+              isDraft: false,
+              updatedAt: Date.now(),
+            };
+            this._log(`找到${found.by === "marker" ? "带本篇标记" : "同名"}的博文 #${found.id},这次会更新它而不是新建`, "warn");
+          }
+        }
         const isUpdate = !!(mapping && mapping.postId > 0);
 
         let base = null;
@@ -7742,7 +7931,7 @@
         post.id = (isUpdate && !postMissing) ? mapping.postId : -1;
         post.title = title;
         /* 正文是 HTML,别再让博客园按 Markdown 解析 */
-        post.postBody = bodyHtml;
+        post.postBody = cnbBodyWithMarker(bodyHtml, docId);
         post.isMarkdown = false;
         post.postType = POST_TYPE_BLOG;
         /* 高级选项一组 */
@@ -7773,16 +7962,20 @@
         this._log(`发布成功:博文 #${resp.id} ${url || ""}`, "ok");
 
         /* 5. 记录关联 */
-        this.data.mappings[docId] = {
+        const record = {
           postId: resp.id,
           title,
           url,
           isDraft: form.publish === false,
           updatedAt: Date.now(),
         };
+        this.data.mappings[docId] = record;
         /* 6. 发布过的留在「发布清单」里(状态列会显示「已发布」),不再自动移出 ——
               想收起来用行尾的垃圾桶手动移出 */
         if (this._ui.selectedDocId === docId) this._ui.selectedDocId = "";
+        /* 先写独立事件日志再落 settings:即便随后重载时旧实例用旧内存覆盖了 settings,
+           下次 onload 重放日志也能把这条关联找回来 */
+        await this._journalAppend({ type: "mapping", docId, record });
         /* 等落盘真的完成:思源会在插件写完 storage 后触发一次插件重载,
            排队写、不等落盘的话,随后那次重载可能读到旧数据 */
         await this._flushSaveAsync();
@@ -8021,6 +8214,7 @@
           updatedAt: Date.now(),
         };
         this.data.hexoMappings[docId] = record;
+        await this._journalAppend({ type: "hexo-mapping", docId, record });
         /* 发布过的**不再从「发布清单」移出** —— 清单就当作这篇文档在这个插件里的状态板:
            发过的留在原地、状态列变成「已发布」,想再发一次直接点那一行;
            真要收起来,行尾的垃圾桶可以手动移出 */
@@ -8186,6 +8380,11 @@
             confirm(`${NAME} · 解除关联`, tip, () => {
               if (isHexo) delete this.data.hexoMappings[docId];
               else delete this.data.mappings[docId];
+              this._journalAppend({
+                type: isHexo ? "hexo-mapping" : "mapping",
+                docId,
+                record: null,
+              });
               this._flushSave();
               this._paintMappedList(platform);
               showMessage(`${NAME}:已解除关联`);
@@ -8726,6 +8925,7 @@
             "博客园上已有的博文不会被删除。确定清空吗?",
             () => {
               this.data.mappings = {};
+              this._journalAppend({ type: "mappings-clear", plat: "cnblogs" });
               this._flushSave();
               showMessage(`${NAME}:已清空关联记录,再发布会新建博文`);
               this._paintSetMain();
@@ -8885,6 +9085,7 @@
             "博客仓库里已有的文件不会被删除。确定清空吗?",
             () => {
               this.data.hexoMappings = {};
+              this._journalAppend({ type: "mappings-clear", plat: "hexo" });
               this._flushSave();
               showMessage(`${NAME}:已清空文章文件记录`);
               this._paintSetMain();
